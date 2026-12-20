@@ -17,9 +17,11 @@ from datetime import datetime, timezone
 SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT"]
 ENTRY_DAYS = 20
 EXIT_DAYS = 10
-STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
-# Публичное зеркало рыночных данных Binance: без ключей и без гео-блокировки
-# (api.binance.com отвечает 451 на серверах GitHub Actions в США).
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATE_FILE = os.path.join(HERE, "state.json")
+ENV_FILE = os.path.join(HERE, ".env")  # TELEGRAM_TOKEN и TELEGRAM_CHAT_ID, в git не попадает
+LOG_FILE = os.path.join(HERE, "bot.log")
+# Публичное зеркало рыночных данных Binance: без ключей и без региональных блокировок.
 KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
 FOOTER = "Действовать: сегодня, спот, без плеча"
 
@@ -132,6 +134,18 @@ def fetch_closed_candles(symbol, now_ms):
     ]
 
 
+def fetch_market(attempts=10, pause=30):
+    """Свечи всех монет. Если сети пока нет (компьютер только проснулся), ждёт до ~5 минут."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return {s: fetch_closed_candles(s, int(time.time() * 1000)) for s in SYMBOLS}
+        except OSError as e:
+            if attempt == attempts:
+                raise
+            log(f"Нет связи с Binance ({e}), попытка {attempt}/{attempts}, жду {pause} с")
+            time.sleep(pause)
+
+
 def send_telegram(text):
     token = os.environ.get("TELEGRAM_TOKEN")
     chat_id = os.environ.get("TELEGRAM_CHAT_ID")
@@ -158,25 +172,63 @@ def save_state(state):
         f.write("\n")
 
 
+def load_env():
+    """Читает KEY=VALUE из .env в переменные окружения."""
+    if not os.path.exists(ENV_FILE):
+        return
+    with open(ENV_FILE, encoding="utf-8-sig") as f:
+        for line in f:
+            key, sep, value = line.strip().partition("=")
+            if sep and not key.startswith("#"):
+                os.environ.setdefault(key.strip(), value.strip().strip('"'))
+
+
+def log(text):
+    line = f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  {text}"
+    print(line)
+    with open(LOG_FILE, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
 def main():
-    market = {s: fetch_closed_candles(s, int(time.time() * 1000)) for s in SYMBOLS}
+    load_env()
+    try:
+        run()
+    except Exception as e:
+        log(f"ОШИБКА: {e!r}")
+        try:
+            send_telegram(
+                "⚠️ Черепаха: запуск не удался, сегодняшнего статуса нет.\n"
+                f"Ошибка: {e}\nПодробности в файле bot.log на компьютере."
+            )
+        except Exception as e2:
+            log(f"Не удалось отправить уведомление о сбое: {e2!r}")
+        sys.exit(1)
+
+
+def run():
+    if "--test-fail" in sys.argv:
+        raise RuntimeError("проверка уведомления о сбое, всё в порядке")
+
+    market = fetch_market()
     state = load_state()
 
     if "--test" in sys.argv:
         # Тот же расчёт, но на копии: state.json не меняется.
         text = process(copy.deepcopy(state), market)
         send_telegram("🧪 ТЕСТ — позиции не меняются\n\n" + text)
+        log("Тестовое сообщение отправлено")
         return
 
     last_candle = market[SYMBOLS[0]][-1]["date"]
     if state.get("last_candle") == last_candle:
-        print(f"Свеча {last_candle} уже обработана, выходим.")
+        log(f"Свеча {last_candle} уже обработана, ничего не делаю")
         return
 
     send_telegram(process(state, market))
     state["last_candle"] = last_candle
     save_state(state)
-    print(f"Обработана свеча {last_candle}. Позиции: {list(state['positions'])}")
+    log(f"Обработана свеча {last_candle}, позиции: {list(state['positions']) or 'нет'}")
 
 
 if __name__ == "__main__":
