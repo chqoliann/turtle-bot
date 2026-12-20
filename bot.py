@@ -1,9 +1,11 @@
 """Бот «Черепаха».
 
-Вход: дневная свеча закрылась выше максимума 20 предыдущих дней.
-Выход: дневная свеча закрылась ниже минимума 10 предыдущих дней.
-Сигналы уходят в Telegram, открытые позиции хранятся в state.json.
+Покупка: дневная свеча закрылась выше максимума 20 предыдущих дней.
+Продажа: дневная свеча закрылась ниже минимума 10 предыдущих дней.
+Раз в день бот шлёт в Telegram одно сообщение со статусом каждой монеты.
+Открытые позиции хранятся в state.json.
 """
+import copy
 import json
 import os
 import sys
@@ -19,6 +21,7 @@ STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.jso
 # Публичное зеркало рыночных данных Binance: без ключей и без гео-блокировки
 # (api.binance.com отвечает 451 на серверах GitHub Actions в США).
 KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
+FOOTER = "Действовать: сегодня, спот, без плеча"
 
 
 # ---------- Правила ----------
@@ -43,11 +46,16 @@ def broken_exit_level(candles):
 
 
 def next_exit_level(candles):
-    """Уровень выхода на завтра: минимум последних 10 дней, включая сегодня."""
+    """Уровень продажи на завтра: минимум последних 10 дней, включая сегодня."""
     return min(c["low"] for c in candles[-EXIT_DAYS:])
 
 
-# ---------- Логика дня ----------
+def next_entry_level(candles):
+    """Уровень покупки на завтра: максимум последних 20 дней, включая сегодня."""
+    return max(c["high"] for c in candles[-ENTRY_DAYS:])
+
+
+# ---------- Сообщение ----------
 
 def coin(symbol):
     return symbol.removesuffix("USDT")
@@ -57,51 +65,53 @@ def fmt(price):
     return f"{price:,.2f}".replace(",", " ")
 
 
-def process(state, market, today):
-    """Применяет правила ко всем монетам, меняет state, возвращает сообщения.
+def ru_date(iso_date):
+    y, m, d = iso_date.split("-")
+    return f"{d}.{m}.{y}"
+
+
+def coin_status(symbol, candles, positions):
+    """Статус одной монеты. Меняет positions при покупке и продаже."""
+    close = candles[-1]["close"]
+    pos = positions.get(symbol)
+
+    if pos and exit_signal(candles):
+        del positions[symbol]
+        return (
+            "🔴 ПРОДАТЬ СЕЙЧАС\n"
+            f"Цена {fmt(close)}, закрылась ниже {fmt(broken_exit_level(candles))}\n"
+            f"Итог: {(close / pos['entry_price'] - 1) * 100:+.1f}% от покупки по {fmt(pos['entry_price'])}"
+        )
+    if pos:
+        return (
+            "✅ ДЕРЖАТЬ\n"
+            f"Куплено {ru_date(pos['entry_date'])} по {fmt(pos['entry_price'])}\n"
+            f"Продать, если закроется ниже {fmt(next_exit_level(candles))}"
+        )
+    if entry_signal(candles):
+        positions[symbol] = {"entry_price": close, "entry_date": candles[-1]["date"]}
+        return (
+            "🟢 КУПИТЬ СЕЙЧАС\n"
+            f"Цена {fmt(close)}\n"
+            f"Продать, если закроется ниже {fmt(next_exit_level(candles))}"
+        )
+    level = next_entry_level(candles)
+    return (
+        "⏳ ЖДАТЬ\n"
+        f"Купить, если закроется выше {fmt(level)}\n"
+        f"Сейчас {fmt(close)}, до уровня {(level / close - 1) * 100:.1f}%"
+    )
+
+
+def process(state, market):
+    """Применяет правила ко всем монетам, меняет state и возвращает текст сообщения.
 
     market: {symbol: [закрытые дневные свечи, старые в начале]}
-    today: дата запуска (UTC), нужна для воскресной сводки.
     """
     positions = state.setdefault("positions", {})
-    messages = []
-    for symbol, candles in market.items():
-        close = candles[-1]["close"]
-        if symbol in positions:
-            if exit_signal(candles):
-                entry = positions.pop(symbol)["entry_price"]
-                messages.append(
-                    f"🐢 {coin(symbol)}: ВЫХОД\n"
-                    f"Цена: {fmt(close)}\n"
-                    f"Уровень выхода: {fmt(broken_exit_level(candles))} (пробит)\n"
-                    f"Результат: {(close / entry - 1) * 100:+.1f}% от входа {fmt(entry)}"
-                )
-        elif entry_signal(candles):
-            positions[symbol] = {"entry_price": close, "entry_date": candles[-1]["date"]}
-            messages.append(
-                f"🐢 {coin(symbol)}: ВХОД\n"
-                f"Цена: {fmt(close)}\n"
-                f"Уровень выхода: {fmt(next_exit_level(candles))}"
-            )
-
-    if today.weekday() == 6:  # воскресенье
-        messages.append(weekly_summary(positions, market))
-    return messages
-
-
-def weekly_summary(positions, market):
-    if not positions:
-        return "🐢 Сводка за неделю: открытых позиций нет."
-    lines = ["🐢 Сводка за неделю, открытые позиции:"]
-    for symbol, pos in positions.items():
-        candles = market[symbol]
-        close = candles[-1]["close"]
-        lines.append(
-            f"\n{coin(symbol)}: вход {fmt(pos['entry_price'])} ({pos['entry_date']}), "
-            f"сейчас {fmt(close)} ({(close / pos['entry_price'] - 1) * 100:+.1f}%), "
-            f"выход {fmt(next_exit_level(candles))}"
-        )
-    return "\n".join(lines)
+    day = next(iter(market.values()))[-1]["date"]
+    blocks = [f"{coin(s)} — {coin_status(s, c, positions)}" for s, c in market.items()]
+    return f"🐢 Черепаха, итоги дня {ru_date(day)}\n\n" + "\n\n".join(blocks) + f"\n\n{FOOTER}"
 
 
 # ---------- Ввод-вывод ----------
@@ -149,21 +159,13 @@ def save_state(state):
 
 
 def main():
-    now = datetime.now(timezone.utc)
     market = {s: fetch_closed_candles(s, int(time.time() * 1000)) for s in SYMBOLS}
     state = load_state()
 
     if "--test" in sys.argv:
-        lines = ["🐢 Тестовое сообщение: бот «Черепаха» на связи.", ""]
-        for symbol, candles in market.items():
-            lines.append(
-                f"{coin(symbol)}: закрытие {fmt(candles[-1]['close'])}, "
-                f"вход выше {fmt(max(c['high'] for c in candles[-ENTRY_DAYS:]))}, "
-                f"выход ниже {fmt(next_exit_level(candles))}"
-            )
-        open_coins = ", ".join(coin(s) for s in state.get("positions", {})) or "нет"
-        lines.append(f"\nОткрытые позиции: {open_coins}")
-        send_telegram("\n".join(lines))
+        # Тот же расчёт, но на копии: state.json не меняется.
+        text = process(copy.deepcopy(state), market)
+        send_telegram("🧪 ТЕСТ — позиции не меняются\n\n" + text)
         return
 
     last_candle = market[SYMBOLS[0]][-1]["date"]
@@ -171,8 +173,7 @@ def main():
         print(f"Свеча {last_candle} уже обработана, выходим.")
         return
 
-    for text in process(state, market, now.date()):
-        send_telegram(text)
+    send_telegram(process(state, market))
     state["last_candle"] = last_candle
     save_state(state)
     print(f"Обработана свеча {last_candle}. Позиции: {list(state['positions'])}")

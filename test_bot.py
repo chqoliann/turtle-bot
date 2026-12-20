@@ -1,20 +1,16 @@
 import unittest
-from datetime import date
-
 import bot
 
 
 def candles(closes, spread=1.0):
     """Свечи с high = close + spread и low = close - spread."""
     return [
-        {"date": f"d{i}", "high": c + spread, "low": c - spread, "close": c}
+        {"date": f"2026-11-{i + 1:02d}", "high": c + spread, "low": c - spread, "close": c}
         for i, c in enumerate(closes)
     ]
 
 
 FLAT = [100.0] * 20  # 20 дней: high 101, low 99
-SATURDAY = date(2026, 12, 19)
-SUNDAY = date(2026, 12, 20)
 
 
 class EntryRule(unittest.TestCase):
@@ -57,43 +53,44 @@ class ExitRule(unittest.TestCase):
 
 
 class Process(unittest.TestCase):
-    def test_entry_opens_position_and_reports(self):
+    def test_buy_now_opens_position(self):
         state = {"positions": {}}
-        msgs = bot.process(state, {"BTCUSDT": candles(FLAT + [105])}, SATURDAY)
+        text = bot.process(state, {"BTCUSDT": candles(FLAT + [105])})
         self.assertEqual(state["positions"]["BTCUSDT"]["entry_price"], 105)
-        self.assertEqual(len(msgs), 1)
-        self.assertIn("BTC: ВХОД", msgs[0])
-        self.assertIn("Цена: 105.00", msgs[0])
-        self.assertIn("Уровень выхода: 99.00", msgs[0])
+        self.assertIn("BTC — 🟢 КУПИТЬ СЕЙЧАС", text)
+        self.assertIn("Цена 105.00", text)
+        self.assertIn("Продать, если закроется ниже 99.00", text)
 
-    def test_no_second_entry_when_already_open(self):
-        state = {"positions": {"BTCUSDT": {"entry_price": 90, "entry_date": "d0"}}}
-        msgs = bot.process(state, {"BTCUSDT": candles(FLAT + [105])}, SATURDAY)
-        self.assertEqual(msgs, [])
+    def test_hold_shows_purchase_and_sell_level(self):
+        state = {"positions": {"BTCUSDT": {"entry_price": 90, "entry_date": "2026-12-01"}}}
+        text = bot.process(state, {"BTCUSDT": candles(FLAT + [105])})
         self.assertEqual(state["positions"]["BTCUSDT"]["entry_price"], 90)
+        self.assertIn("BTC — ✅ ДЕРЖАТЬ", text)
+        self.assertIn("Куплено 01.12.2026 по 90.00", text)
+        self.assertIn("Продать, если закроется ниже 99.00", text)
 
-    def test_exit_closes_position_and_reports(self):
-        state = {"positions": {"ETHUSDT": {"entry_price": 80, "entry_date": "d0"}}}
-        msgs = bot.process(state, {"ETHUSDT": candles(FLAT + [96])}, SATURDAY)
+    def test_sell_now_closes_position(self):
+        state = {"positions": {"ETHUSDT": {"entry_price": 80, "entry_date": "2026-12-01"}}}
+        text = bot.process(state, {"ETHUSDT": candles(FLAT + [96])})
         self.assertEqual(state["positions"], {})
-        self.assertIn("ETH: ВЫХОД", msgs[0])
-        self.assertIn("Уровень выхода: 99.00", msgs[0])
-        self.assertIn("+20.0%", msgs[0])
+        self.assertIn("ETH — 🔴 ПРОДАТЬ СЕЙЧАС", text)
+        self.assertIn("закрылась ниже 99.00", text)
+        self.assertIn("+20.0%", text)
 
-    def test_exit_ignored_without_position(self):
+    def test_wait_shows_buy_level_and_distance(self):
         state = {"positions": {}}
-        self.assertEqual(bot.process(state, {"ETHUSDT": candles(FLAT + [50])}, SATURDAY), [])
+        text = bot.process(state, {"SOLUSDT": candles(FLAT[:-1] + [90.9])})
+        self.assertEqual(state["positions"], {})
+        self.assertIn("SOL — ⏳ ЖДАТЬ", text)
+        self.assertIn("Купить, если закроется выше 101.00", text)
+        self.assertIn("Сейчас 90.90, до уровня 11.1%", text)
 
-    def test_sunday_summary(self):
-        state = {"positions": {"SOLUSDT": {"entry_price": 50, "entry_date": "d0"}}}
-        msgs = bot.process(state, {"SOLUSDT": candles(FLAT)}, SUNDAY)
-        self.assertEqual(len(msgs), 1)
-        self.assertIn("SOL", msgs[0])
-        self.assertIn("+100.0%", msgs[0])
-
-    def test_sunday_summary_without_positions(self):
-        msgs = bot.process({"positions": {}}, {"BNBUSDT": candles(FLAT)}, SUNDAY)
-        self.assertIn("открытых позиций нет", msgs[0])
+    def test_one_message_for_all_coins_with_footer(self):
+        market = {"BTCUSDT": candles(FLAT + [105]), "ETHUSDT": candles(FLAT + [100])}
+        text = bot.process({"positions": {}}, market)
+        self.assertIn("BTC — 🟢", text)
+        self.assertIn("ETH — ⏳", text)
+        self.assertTrue(text.endswith("Действовать: сегодня, спот, без плеча"))
 
 
 if __name__ == "__main__":
